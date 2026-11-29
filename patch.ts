@@ -3,7 +3,7 @@
  *
  * - `renderToken` turns each `code` token into a rounded box (see `box.ts`).
  * - `render` strips the zero-width label markers from the final lines and remembers their rows.
- * - `handleMouse` copies a block when its label is clicked.
+ * - `handleMouse` copies a block when its label is clicked, or one command when its button is.
  *
  * Another extension can wrap a Markdown instance's `renderToken` after this one (pi-tidy does);
  * `adopt()` keeps the boxes on top of such a wrapper. If a Pi update renames these internals,
@@ -21,12 +21,13 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { type Hit, copyLabel, LABEL_WIDTH, marker, renderCodeBox, stripMarkers } from "./box.ts";
+import { type ShellCommand, shellBlock } from "./shell.ts";
 
 /** How long a label keeps saying `✓ copied`. */
 export const COPIED_MS = 1500;
 
-type Block = { code: string; lang?: string };
-type Copied = { block: number };
+type Block = { code: string; lang?: string; commands: readonly ShellCommand[] };
+type Copied = { block: number; command?: number };
 
 type MarkdownInternals = {
 	theme: MarkdownTheme;
@@ -39,6 +40,9 @@ type MarkdownInternals = {
 type State = {
 	/** Boxes by the id their marker carries; ids outlive the render that made them. */
 	blocks: Map<number, Block>;
+	/** Token source → id, so a block keeps its id when Pi lexes the message again. */
+	ids: Map<string, number>;
+	nextId: number;
 	full?: boolean;
 	copied?: Copied;
 	out?: { raw: string[]; copied: Copied | undefined; lines: string[]; hits: Hit[] };
@@ -105,13 +109,14 @@ export function install(options: InstallOptions = {}): void {
 
 	/**
 	 * A code token's id, stable across re-renders. Pi 1.5 reuses a block it has already drawn,
-	 * marker and all, so the id has to outlive the render that made it.
+	 * marker and all, so the id has to outlive the render that made it; and it holds the tokens it
+	 * lexed weakly, so a collected cache makes it lex the message afresh and every block is a new
+	 * object with the same source. The source survives both, so that is the id. Two blocks with the
+	 * same source share it, which only shows when both flash `✓` at once.
 	 */
-	const ids = new WeakMap<object, number>();
-	let nextId = 0;
-	const idOf = (token: Token): number => {
-		let id = ids.get(token);
-		if (id === undefined) ids.set(token, (id = nextId++));
+	const idOf = (state: State, token: Token): number => {
+		let id = state.ids.get(token.raw);
+		if (id === undefined) state.ids.set(token.raw, (id = state.nextId++));
 		return id;
 	};
 
@@ -122,16 +127,25 @@ export function install(options: InstallOptions = {}): void {
 		const code = token as Tokens.Code;
 		const state = stateOf(md);
 		const full = isFullscreen();
-		const id = idOf(token);
-		state.blocks.set(id, { code: code.text, lang: code.lang });
+		const id = idOf(state, token);
+		// A shell block copies without its prompts, and each of its commands gets its own button.
+		const shell = shellBlock(code.text, code.lang);
+		const commands = shell?.commands ?? [];
+		state.blocks.set(id, { code: shell?.text ?? code.text, lang: code.lang, commands });
+		const copied = state.copied?.block === id ? state.copied : undefined;
 		const box = renderCodeBox({
 			code: code.text,
 			lang: code.lang,
 			width,
 			theme: md.theme,
-			label: full ? copyLabel(state.copied?.block === id) : undefined,
+			// The label answers for the whole block; a copied command answers in its own gutter.
+			label: full ? copyLabel(copied !== undefined && copied.command === undefined) : undefined,
 			labelWidth: LABEL_WIDTH,
 			marker: full ? marker(id) : undefined,
+			commands,
+			lineButtons: full,
+			copiedCommand: copied?.command,
+			lineMarker: full ? (command) => marker(id, command) : undefined,
 		});
 		if (!box) {
 			state.blocks.delete(id);
@@ -185,6 +199,7 @@ export function install(options: InstallOptions = {}): void {
 			// Drop the ids no marker carries any more, so a streamed block's old versions go too.
 			const live = new Set(state.out.hits.map((hit) => hit.block));
 			for (const id of state.blocks.keys()) if (!live.has(id)) state.blocks.delete(id);
+			for (const [source, id] of state.ids) if (!live.has(id)) state.ids.delete(source);
 		}
 		return state.out.lines;
 	};
@@ -195,9 +210,12 @@ export function install(options: InstallOptions = {}): void {
 		const hit = state.out?.hits.find((h) => h.row === event.y && event.x >= h.start && event.x < h.end);
 		const block = hit ? state.blocks.get(hit.block) : undefined;
 		if (!hit || !block) return undefined;
+		const command = hit.command === undefined ? undefined : block.commands[hit.command];
+		if (hit.command !== undefined && !command) return undefined;
+		const text = command?.text ?? block.code;
 
-		const done: Copied = { block: hit.block };
-		void copy(block.code).then(
+		const done: Copied = { block: hit.block, ...(hit.command === undefined ? {} : { command: hit.command }) };
+		void copy(text).then(
 			() => {
 				state.copied = done;
 				this.invalidate();
@@ -217,5 +235,5 @@ export function install(options: InstallOptions = {}): void {
 
 function stateOf(md: MarkdownInternals): State {
 	const self = md as unknown as { [STATE]?: State };
-	return (self[STATE] ??= { blocks: new Map() });
+	return (self[STATE] ??= { blocks: new Map(), ids: new Map(), nextId: 0 });
 }

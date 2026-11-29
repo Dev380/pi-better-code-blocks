@@ -6,6 +6,7 @@
  *
  * - the text is passed through a transform that swaps each complete fence for a one-line sentinel,
  *   so the rich renderer lays out everything around it and the box takes the sentinel's row;
+ * - a shell block's commands each get their own copy button, as they do through `patch.ts`;
  * - every other block (math, tables, a mermaid diagram) stays theirs, and so do its copy buttons:
  *   clicks outside a box are handed back with the row numbers it expects.
  *
@@ -22,6 +23,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { type Hit, copyLabel, LABEL_WIDTH, languageName, MIN_BOX_WIDTH, renderCodeBox } from "./box.ts";
 import { COPIED_MS, fullscreen, notifyCopyError, refresh, requestRender } from "./patch.ts";
+import { type ShellCommand, shellBlock } from "./shell.ts";
 
 type Theme = Pick<MarkdownTheme, "codeBlock" | "codeBlockBorder" | "highlightCode">;
 type Transform = (markdown: string, width: number) => string;
@@ -109,7 +111,9 @@ class Boxes {
 	}
 
 	add(code: string, lang: string | undefined): string {
-		const block = { id: this.next++, code, lang };
+		// `code` is what the box shows; `text` is what it copies, without a shell block's prompts.
+		const shell = shellBlock(code, lang);
+		const block = { id: this.next++, code, text: shell?.text ?? code, lang, commands: shell?.commands ?? [] };
 		this.bySentinel.set(`${this.prefix}${block.id}`, block);
 		this.byId.set(block.id, block);
 		return `${this.prefix}${block.id}`;
@@ -127,7 +131,9 @@ class Boxes {
 	}
 }
 
-type Block = { id: number; code: string; lang?: string };
+type Block = { id: number; code: string; text: string; lang?: string; commands: readonly ShellCommand[] };
+/** What just went to the clipboard: a block's label, or one command's button. */
+type Copied = { block: number; command?: number };
 
 const FENCE = /^(`{3,}|~{3,})[ \t]*(.*)$/;
 const CLOSE = /^(`{3,}|~{3,})[ \t]*$/;
@@ -174,16 +180,16 @@ function closing(lines: readonly string[], from: number, fence: string): number 
 
 /**
  * A rich-rendered message with this extension's boxes on its code blocks. Its own rows are passed
- * through untouched, and so are its clicks: only the label rows are answered here.
+ * through untouched, and so are its clicks: only the label and the buttons answer here.
  */
 class BoxedMarkdown implements Component {
 	private readonly inner: Component;
 	private readonly boxes: Boxes;
 	private readonly paddingX: number;
-	private copied?: number;
+	private copied?: Copied;
 	private cache?: {
 		inner: readonly string[];
-		copied: number | undefined;
+		copied: Copied | undefined;
 		lines: string[];
 		/** Outer row → the inner row it came from; a box's rows are absent. */
 		source: number[];
@@ -204,19 +210,25 @@ class BoxedMarkdown implements Component {
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
 		const prefix = " ".repeat(this.paddingX);
 		const boxTheme = theme();
+		const full = fullscreen();
 		const lines: string[] = [];
 		const source: number[] = [];
 		const hits: Hit[] = [];
 		inner.forEach((row, y) => {
 			const block = this.boxes.find(row);
+			const copied = block && this.copied?.block === block.id ? this.copied : undefined;
 			const box = block
 				? renderCodeBox({
 						code: block.code,
 						lang: block.lang,
 						width: contentWidth,
 						theme: boxTheme,
-						label: fullscreen() ? copyLabel(this.copied === block.id) : undefined,
+						// The label answers for the whole block; a copied command answers in its own gutter.
+						label: full ? copyLabel(copied !== undefined && copied.command === undefined) : undefined,
 						labelWidth: LABEL_WIDTH,
+						commands: block.commands,
+						lineButtons: full,
+						copiedCommand: copied?.command,
 					})
 				: undefined;
 			if (!block || !box) {
@@ -230,6 +242,10 @@ class BoxedMarkdown implements Component {
 				const start = this.paddingX + box.label.col;
 				hits.push({ row: top, start, end: start + box.label.width, block: block.id });
 			}
+			for (const button of box.buttons ?? []) {
+				const start = this.paddingX + button.col;
+				hits.push({ row: top + button.line, start, end: start + button.width, block: block.id, command: button.command });
+			}
 		});
 
 		this.cache = { inner, copied: this.copied, lines, source, hits };
@@ -242,7 +258,7 @@ class BoxedMarkdown implements Component {
 		if (event.type === "click" && event.button === "left") {
 			const hit = cache.hits.find((h) => h.row === event.y && event.x >= h.start && event.x < h.end);
 			if (hit) {
-				this.copy(hit.block);
+				this.copy(hit.block, hit.command);
 				return { handled: true, render: true };
 			}
 		}
@@ -257,14 +273,17 @@ class BoxedMarkdown implements Component {
 		this.inner.invalidate?.();
 	}
 
-	private copy(block: number): void {
-		const code = this.boxes.get(block)?.code;
-		if (code === undefined) return;
-		void copy(code).then(() => {
-			this.copied = block;
+	private copy(block: number, command?: number): void {
+		const found = this.boxes.get(block);
+		if (!found) return;
+		const text = command === undefined ? found.text : found.commands[command]?.text;
+		if (text === undefined) return;
+		const done: Copied = { block, ...(command === undefined ? {} : { command }) };
+		void copy(text).then(() => {
+			this.copied = done;
 			requestRender();
 			setTimeout(() => {
-				if (this.copied !== block) return;
+				if (this.copied !== done) return;
 				this.copied = undefined;
 				requestRender();
 			}, COPIED_MS);

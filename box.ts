@@ -1,13 +1,20 @@
 /**
  * Draws a code block as a rounded, org-modern-style box:
  *
- *     ╭─ typescript ──────────────── ⧉ copy ─╮
- *     │ const answer = 42;                    │
- *     ╰───────────────────────────────────────╯
+ *     ╭─ typescript ────────────────  ⧉ copy  ─╮
+ *     │ const answer = 42;                     │
+ *     ╰────────────────────────────────────────╯
  *
- * Pure rendering only. `patch.ts` supplies the theme, the copy label and a zero-width marker
- * at the label, so a click can be mapped back to the block after Pi has wrapped and padded the
- * lines.
+ * A shell block gets a button on each of its commands, in a gutter inside the right border:
+ *
+ *     ╭─ bash ──────────────────────────  ⧉ copy  ─╮
+ *     │ npm install                              ⧉ │
+ *     │ npm test                                 ⧉ │
+ *     ╰────────────────────────────────────────────╯
+ *
+ * Pure rendering only. `patch.ts` supplies the theme, the copy label and zero-width markers at
+ * the label and the buttons, so a click can be mapped back to the block after Pi has wrapped and
+ * padded the lines.
  */
 import {
 	type MarkdownTheme,
@@ -16,6 +23,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import type { ShellCommand } from "./shell.ts";
 
 /** Below this a box cannot hold a readable code line; Pi's own rendering is left alone. */
 export const MIN_BOX_WIDTH = 12;
@@ -23,6 +31,16 @@ export const MIN_BOX_WIDTH = 12;
 /** The label a box's top border carries, and what it says once the code is on the clipboard. */
 const LABEL = "⧉ copy";
 const DONE = "✓ copied";
+
+/** A command's button, and what it shows while its command is on the clipboard. */
+const BUTTON = "⧉";
+const BUTTON_DONE = "✓";
+
+/** The gutter the buttons sit in, inside the right border. */
+const GUTTER = 2;
+
+/** Dim, as the label is: an affordance, not part of the code. */
+const dim = (text: string): string => `\x1b[2m${text}\x1b[22m`;
 
 /** The label slot's width: the widest state, so the top border does not move while copying. */
 export const LABEL_WIDTH = Math.max(visibleWidth(LABEL), visibleWidth(DONE));
@@ -32,7 +50,7 @@ export function copyLabel(copied: boolean): string {
 	const text = copied ? DONE : LABEL;
 	const pad = Math.max(0, LABEL_WIDTH - visibleWidth(text));
 	const left = Math.floor(pad / 2);
-	return `\x1b[2m${" ".repeat(left)}${text}${" ".repeat(pad - left)}\x1b[22m`;
+	return dim(`${" ".repeat(left)}${text}${" ".repeat(pad - left)}`);
 }
 
 /** Keep at least this many dashes between the language and the copy label. */
@@ -47,21 +65,36 @@ const H = "─";
 const V = "│";
 
 /** A zero-width OSC sequence. It survives wrapping and is stripped again before display. */
-const MARKER = /\x1b\]7798;(\d+)\x07/g;
+const MARKER = /\x1b\]7798;(\d+)(?:;(\d+))?\x07/g;
 
-export const marker = (index: number): string => `\x1b]7798;${index}\x07`;
+/** `command` is set for a per-command button, and absent for the block's own copy label. */
+export const marker = (block: number, command?: number): string =>
+	`\x1b]7798;${block}${command === undefined ? "" : `;${command}`}\x07`;
 
 export interface Hit {
 	row: number;
 	start: number;
 	end: number;
 	block: number;
+	/** The command whose button was hit; absent for the block's own label. */
+	command?: number;
+}
+
+/** A per-command copy button, positioned relative to the box's own lines. */
+export interface Button {
+	line: number;
+	col: number;
+	width: number;
+	/** Index into the block's commands. */
+	command: number;
 }
 
 export interface CodeBox {
 	lines: string[];
 	/** Where the copy label landed, when one was drawn. */
 	label?: { line: number; col: number; width: number };
+	/** The per-command buttons, when the block is shell and its buttons were asked for. */
+	buttons?: Button[];
 }
 
 export interface CodeBoxOptions {
@@ -75,6 +108,14 @@ export interface CodeBoxOptions {
 	labelWidth?: number;
 	/** Zero-width marker inserted right before the label. */
 	marker?: string;
+	/** A shell block's commands: each gets a copy button in the right gutter. */
+	commands?: readonly ShellCommand[];
+	/** Whether the buttons can be clicked (fullscreen TUI); without it no gutter is drawn. */
+	lineButtons?: boolean;
+	/** The command that just went to the clipboard, which shows `✓` in its gutter. */
+	copiedCommand?: number;
+	/** Zero-width marker inserted right before a command's button. */
+	lineMarker?: (command: number) => string;
 }
 
 export function renderCodeBox(options: CodeBoxOptions): CodeBox | undefined {
@@ -104,17 +145,36 @@ export function renderCodeBox(options: CodeBoxOptions): CodeBox | undefined {
 	}
 	if (!top) return undefined;
 
-	const inner = width - 4; // "│ " + content + " │"
-	const body = codeLines(options).flatMap((line) =>
-		wrapTextWithAnsi(line, inner).map((part) => {
+	const commands = options.lineButtons === true ? (options.commands ?? []) : [];
+	const gutter = commands.length > 0;
+	const inner = width - 4 - (gutter ? GUTTER : 0); // "│ " + content + gutter + " │"
+	const starts = new Map(commands.map((command, index) => [command.start, index]));
+
+	const body: string[] = [];
+	const buttons: Button[] = [];
+	codeLines(options).forEach((line, source) => {
+		const command = starts.get(source);
+		wrapTextWithAnsi(line, inner).forEach((part, row) => {
 			const padding = Math.max(0, inner - visibleWidth(part));
-			return border(`${V} `) + part + " ".repeat(padding) + border(` ${V}`);
-		}),
-	);
+			let side = "";
+			if (gutter) {
+				side = " ".repeat(GUTTER);
+				// One button per command, on the row it starts on, right inside the border.
+				if (command !== undefined && row === 0) {
+					const glyph = options.copiedCommand === command ? BUTTON_DONE : BUTTON;
+					side = ` ${options.lineMarker?.(command) ?? ""}${dim(glyph)}`;
+					// `line` is a row of the box, whose first row is the top border.
+					buttons.push({ line: body.length + 1, col: 2 + inner + 1, width: visibleWidth(glyph), command });
+				}
+			}
+			body.push(border(`${V} `) + part + " ".repeat(padding) + side + border(` ${V}`));
+		});
+	});
 
 	return {
 		lines: [top.line, ...body, border(`${BL}${H.repeat(width - 2)}${BR}`)],
 		...(drewLabel ? { label: { line: 0, col: top.col, width: labelWidth } } : {}),
+		...(buttons.length > 0 ? { buttons } : {}),
 	};
 }
 
@@ -159,22 +219,35 @@ export function languageName(raw: string | undefined): string {
 }
 
 /**
- * Removes the zero-width markers from rendered lines and reports where each copy label ended up.
- * Runs on the final (wrapped, padded) lines, so columns match the mouse event coordinates.
+ * Removes the zero-width markers from rendered lines and reports where each copy label and each
+ * command button ended up. Runs on the final (wrapped, padded) lines, so columns match the mouse
+ * event coordinates.
  */
-export function stripMarkers(lines: readonly string[], labelWidth: number): { lines: string[]; hits: Hit[] } {
+export function stripMarkers(
+	lines: readonly string[],
+	labelWidth: number,
+	buttonWidth = 1,
+): { lines: string[]; hits: Hit[] } {
 	const out: string[] = [];
 	const hits: Hit[] = [];
 	for (const line of lines) {
 		const marks = [...line.matchAll(MARKER)];
-		const first = marks[0];
-		if (!first) {
+		if (marks.length === 0) {
 			out.push(line);
 			continue;
 		}
 		out.push(line.replace(MARKER, ""));
-		const start = visibleWidth(line.slice(0, first.index));
-		hits.push({ row: out.length - 1, start, end: start + labelWidth, block: Number(first[1]) });
+		for (const mark of marks) {
+			const start = visibleWidth(line.slice(0, mark.index));
+			const command = mark[2] === undefined ? undefined : Number(mark[2]);
+			hits.push({
+				row: out.length - 1,
+				start,
+				end: start + (command === undefined ? labelWidth : buttonWidth),
+				block: Number(mark[1]),
+				...(command === undefined ? {} : { command }),
+			});
+		}
 	}
 	return { lines: out, hits };
 }

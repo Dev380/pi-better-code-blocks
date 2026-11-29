@@ -19,7 +19,8 @@ install({
 	copy: async (text) => {
 		copied.push(text);
 	},
-	resetMs: 10,
+	// Long enough that a render in a test never races the label resetting.
+	resetMs: 100,
 });
 
 const id = (text: string) => text;
@@ -62,6 +63,13 @@ const click = (x: number, y: number, height = 1): TuiMouseEvent => ({
 
 /** The visible column of the copy label's first glyph in a rendered line. */
 const labelColumn = (line: string): number => visibleWidth(line.slice(0, line.indexOf("⧉ copy")));
+
+/** The visible column of a command's button glyph in a rendered line. */
+const buttonColumn = (line: string): number => visibleWidth(line.slice(0, line.indexOf("⧉")));
+
+/** The rows of a rendered message that hold a command's button rather than the block's label. */
+const buttonRows = (lines: string[]): number[] =>
+	lines.flatMap((line, index) => (line.includes("⧉") && !line.includes("⧉ copy") ? [index] : []));
 
 /**
  * pi-tidy's shape: it wraps a Markdown instance's `renderToken` and rebuilds a `code` token's rows
@@ -223,4 +231,72 @@ test("lets a displaced wrapper draw a block too narrow to box", () => {
 	const out = text(md.render(8));
 	assert.match(out, /─ ts/);
 	assert.ok(!out.includes("╭"));
+});
+
+test("gives each command of a shell block its own button", () => {
+	const lines = render("```console\n$ npm install\nadded 3 packages\n$ npm test\n```", 40);
+	const rows = buttonRows(lines);
+	assert.equal(rows.length, 2, "the output line has no button");
+	assert.match(text(lines), /⧉ copy/);
+	for (const line of lines) assert.equal(visibleWidth(line), 40);
+});
+
+test("copies one command from its button, without its prompt", async () => {
+	const md = new Markdown("```console\n$ npm install\nadded 3 packages\n$ npm test\n```", 0, 0, theme);
+	const lines = md.render(40);
+	const second = buttonRows(lines)[1] ?? 0;
+
+	assert.equal((md as Clickable).handleMouse?.(click(buttonColumn(lines[second] ?? ""), second))?.handled, true);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(copied.at(-1), "npm test");
+
+	// The copied command answers in its own gutter; the label still offers the whole block.
+	const after = text(md.render(40));
+	assert.match(after, /npm test +✓ │/);
+	assert.match(after, /⧉ copy/);
+});
+
+test("copies a multi-line command from its button as one", async () => {
+	const md = new Markdown("```bash\ndocker run \\\n  --rm alpine\nnpm test\n```", 0, 0, theme);
+	const lines = md.render(40);
+	const first = buttonRows(lines)[0] ?? 0;
+
+	assert.equal((md as Clickable).handleMouse?.(click(buttonColumn(lines[first] ?? ""), first))?.handled, true);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(copied.at(-1), "docker run \\\n  --rm alpine");
+});
+
+test("keeps the copied ✓ when Pi lexes the message again", async () => {
+	const md = new Markdown("```bash\nnpm install\nnpm test\n```", 0, 0, theme);
+	const lines = md.render(40);
+	const second = buttonRows(lines)[1] ?? 0;
+	assert.equal((md as Clickable).handleMouse?.(click(buttonColumn(lines[second] ?? ""), second))?.handled, true);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+
+	// Pi holds the tokens it lexed weakly: once they are collected, the next render lexes the
+	// message afresh and every code block is a new object with the same source.
+	(md as unknown as { cachedTokens?: unknown }).cachedTokens = undefined;
+	assert.match(text(md.render(40)), /npm test +✓ │/);
+});
+
+test("copies a shell block without its prompts from the label", async () => {
+	const md = new Markdown("```console\n$ npm install\n$ npm test\n```", 0, 0, theme);
+	const lines = md.render(40);
+	const row = lines.findIndex((line) => line.includes("⧉ copy"));
+	assert.ok(row >= 0);
+
+	assert.equal((md as Clickable).handleMouse?.(click(labelColumn(lines[row] ?? ""), row))?.handled, true);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(copied.at(-1), "npm install\nnpm test");
+});
+
+test("leaves a block that is not shell without buttons, copied verbatim", async () => {
+	const md = new Markdown("```ts\nconst x = 1;\n```", 0, 0, theme);
+	const lines = md.render(40);
+	assert.deepEqual(buttonRows(lines), []);
+
+	const row = lines.findIndex((line) => line.includes("⧉ copy"));
+	assert.equal((md as Clickable).handleMouse?.(click(labelColumn(lines[row] ?? ""), row))?.handled, true);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(copied.at(-1), "const x = 1;");
 });

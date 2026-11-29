@@ -101,6 +101,13 @@ const click = (x: number, y: number): TuiMouseEvent => ({
 });
 const labelColumn = (line: string): number => visibleWidth(line.slice(0, line.indexOf("⧉ copy")));
 
+/** The rows of a rendered message that hold a command's button rather than the block's label. */
+const buttonRows = (lines: string[]): number[] =>
+	lines.flatMap((line, index) => (line.includes("⧉") && !line.includes("⧉ copy") ? [index] : []));
+
+/** The visible column of a command's button glyph in a rendered line. */
+const buttonColumn = (line: string): number => visibleWidth(line.slice(0, line.indexOf("⧉")));
+
 test("draws a box where the rich renderer had a code block", () => {
 	const { lines } = render("intro\n\n```ts\nconst x = 1;\n```\n\noutro");
 	const out = text(lines);
@@ -167,4 +174,27 @@ test("hands clicks outside a box back with the rich renderer's own rows", () => 
 	assert.equal(theirs, 4);
 	assert.equal(component.handleMouse?.(click(0, theirs))?.handled, true);
 	assert.equal(component.handleMouse?.(click(0, 1)), undefined, "a click inside a box is not theirs");
+});
+
+test("gives each shell command its own button, and copies it without its prompt", async () => {
+	const { lines, component } = render("```console\n$ npm install\nadded 3 packages\n$ npm test\n```");
+	const rows = buttonRows(lines);
+	assert.equal(rows.length, 2, "the output line has no button");
+	assert.match(text(lines), /⧉ copy/);
+
+	const second = rows[1] ?? 0;
+	assert.equal(component.handleMouse?.(click(buttonColumn(lines[second] ?? ""), second))?.handled, true);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(copied.at(-1), "npm test");
+	assert.match(text(component.render(60)), /npm test +✓ │/);
+});
+
+test("copies a shell block without its prompts from the label", async () => {
+	const { lines, component } = render("```console\n$ npm install\n$ npm test\n```");
+	const row = lines.findIndex((line) => line.includes("⧉ copy"));
+	assert.ok(row >= 0);
+
+	assert.equal(component.handleMouse?.(click(labelColumn(lines[row] ?? ""), row))?.handled, true);
+	await new Promise((resolve) => setTimeout(resolve, 0));
+	assert.equal(copied.at(-1), "npm install\nnpm test");
 });
